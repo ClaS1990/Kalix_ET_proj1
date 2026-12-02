@@ -189,6 +189,20 @@
           },
           "minItems": 17,
           "description": "Sacramento model parameters (17 values)"
+        },
+        "et_equation": {
+          "type": "string",
+          "enum": ["sacramento", "evap_3", "evap_4", "evap_8", "evap_19", "evap_21"],
+          "description": "Evaporation equation for the upper and lower zone tension water (default sacramento)"
+        },
+        "et_params": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "description": "Parameters p1, p2 of the chosen et_equation"
         }
       },
       "additionalProperties": false
@@ -216,7 +230,7 @@
         "pond_demand": {
           "type": "string",
           "description": "Pond demand data reference name"
-        },
+        }
       },
       "additionalProperties": false
     }

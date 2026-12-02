@@ -61,6 +61,11 @@ public class ParameterExpressionLibrary {
         Map.entry("uztwm", "log_range(g(#),12,180)"),
         Map.entry("zperc", "log_range(g(#),1,600)"),
         Map.entry("laguh", "lin_range(g(#),0,3)"),
+        // Sacramento et_equation parameters. The fraction ranges fit evap_3,
+        // evap_4 and evap_19; evap_8's p2 and evap_21's p1 are in mm and need
+        // a range in mm, e.g. lin_range(g(#),1,200).
+        Map.entry("et_p1", "lin_range(g(#),0,1)"),
+        Map.entry("et_p2", "lin_range(g(#),0,1)"),
 
         // AWBM parameters. a1 and a2 are searched over [0, 0.5] each so that
         // a1 + a2 <= 1 holds for every candidate; the engine rejects a set

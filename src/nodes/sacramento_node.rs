@@ -226,6 +226,18 @@ impl Node for SacramentoNode {
 // OptimisableComponent Implementation
 // ============================================================================
 
+/// The ET equation parameters exist only for the equation that uses them, so
+/// an optimisation cannot spend effort on a parameter that changes nothing.
+fn check_et_param(node: &SacramentoNode, name: &str) -> Result<(), String> {
+    let equation = node.sacramento_model.et_equation;
+    if equation.parameter_names().contains(&name) {
+        Ok(())
+    } else {
+        Err(format!("Sacramento parameter '{}' is not used by et_equation = {} in node '{}'",
+                    name, equation.as_name(), node.name))
+    }
+}
+
 /// A ratio parameter read back. Undefined when the denominator is 0 or NaN,
 /// and says so rather than returning NaN or infinity.
 fn ratio(numerator: f64, denominator: f64, name: &str, from: &str) -> Result<f64, String> {
@@ -313,6 +325,16 @@ impl OptimisableComponent for SacramentoNode {
                 self.sacramento_model.set_laguh(value);
                 Ok(())
             },
+            "et_p1" => {
+                check_et_param(self, name)?;
+                self.sacramento_model.et_p1 = value;
+                Ok(())
+            },
+            "et_p2" => {
+                check_et_param(self, name)?;
+                self.sacramento_model.et_p2 = value;
+                Ok(())
+            },
             // The ratios write their numerator from the denominator held now
             "sarvaonpctim" => {
                 self.sacramento_model.sarva = value * self.sacramento_model.pctim;
@@ -359,6 +381,8 @@ impl OptimisableComponent for SacramentoNode {
             "uztwm" => Ok(self.sacramento_model.uztwm),
             "zperc" => Ok(self.sacramento_model.zperc),
             "laguh" => Ok(self.sacramento_model.get_laguh()),
+            "et_p1" => check_et_param(self, name).map(|_| self.sacramento_model.et_p1),
+            "et_p2" => check_et_param(self, name).map(|_| self.sacramento_model.et_p2),
             "sarvaonpctim" => ratio(self.sacramento_model.sarva, self.sacramento_model.pctim, name, "pctim"),
             "lzpkonlzsk" => ratio(self.sacramento_model.lzpk, self.sacramento_model.lzsk, name, "lzsk"),
             _ => Err(format!("Unknown Sacramento parameter: {}", name)),
@@ -376,6 +400,9 @@ impl OptimisableComponent for SacramentoNode {
         .iter()
         .map(|s| s.to_string())
         .collect::<Vec<_>>();
+
+        // The ET equation's parameters, when one other than the native is chosen
+        params.extend(self.sacramento_model.et_equation.parameter_names().iter().map(|s| s.to_string()));
 
         // Add rainfall parameters if using linear combination
         params.extend(RainfallWeightHandler::list_params(&self.rain_mm_input));

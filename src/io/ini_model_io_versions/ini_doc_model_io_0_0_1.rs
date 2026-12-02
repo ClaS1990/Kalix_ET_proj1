@@ -16,6 +16,7 @@ use crate::misc::misc_functions::{is_valid_variable_name, is_valid_bare_name, pa
 use crate::nodes::{NodeEnum, blackhole_node::BlackholeNode, confluence_node::ConfluenceNode, gauge_node::GaugeNode, loss_node::LossNode, splitter_node::SplitterNode, regulated_user_node::RegulatedUserNode, field_node::{FieldNode, CropSlot, crop_slot_property, MAX_CROPS}, unregulated_user_node::UnregulatedUserNode, gr4j_node::Gr4jNode, inflow_node::InflowNode, routing_node::{RoutingNode, RoutingSpec}, sacramento_node::SacramentoNode, storage_node::StorageNode, order_control_node::OrderControlNode, awbm_node::AwbmNode, surm_node::SurmNode, gr4jsg_node::Gr4jsgNode, Node};
 use crate::hydrology::rainfall_runoff::gr4j::Gr4Variant;
 use crate::hydrology::rainfall_runoff::awbm::AwbmVariant;
+use crate::hydrology::rainfall_runoff::sacramento::EtEquation;
 use crate::nodes::storage_node::OutletDefinition;
 use crate::nodes::storage_node::OutletDefinition::{OutletWithMOLAndCapacity, OutletWithMOL};
 
@@ -914,6 +915,8 @@ pub fn ini_doc_to_model_0_0_1(ini_doc: IniDocument, working_directory: Option<st
                 "sacramento" => {
                     let mut n = SacramentoNode::new();
                     n.name = node_name.to_string();
+                    let section_line_number = ini_section.line_number;
+                    let mut et_params: Option<(Vec<f64>, usize)> = None;
                     for (name, ini_property) in ini_section.properties {
                         let name_lower = name.to_lowercase();
                         let v = require_non_empty(&ini_property.value, &name, ini_property.line_number).map_err(KalixIoError::Validate)?;
@@ -942,9 +945,40 @@ pub fn ini_doc_to_model_0_0_1(ini_doc: IniDocument, working_directory: Option<st
                                                    ini_property.line_number, params.len())));
                             }
                             n.sacramento_model.set_params_by_vec(params);
+                        } else if name_lower == "et_equation" {
+                            // E1 and E3 evaporation equation. Absent/"sacramento" => native; else a MARRMoT evap_N.
+                            n.sacramento_model.et_equation = EtEquation::from_name(v).ok_or_else(|| KalixIoError::Parse(format!(
+                                "Error on line {}: Unknown Sacramento et_equation '{}' for node '{}' (expected 'sacramento', 'evap_3', 'evap_4', 'evap_8', 'evap_19' or 'evap_21')",
+                                ini_property.line_number, v, node_name
+                            )))?;
+                        } else if name_lower == "et_params" {
+                            let values = csv_string_to_f64_vec(v)
+                                .map_err(|e| KalixIoError::Parse(format!("Error on line {}: {}", ini_property.line_number, e)))?;
+                            et_params = Some((values, ini_property.line_number));
                         } else {
                             return Err(KalixIoError::Validate(format!("Error on line {}: Unexpected parameter '{}' for node '{}'",
                                               ini_property.line_number, name, node_name)));
+                        }
+                    }
+                    // et_params is checked once the whole section is read, as et_equation may follow it.
+                    let equation = n.sacramento_model.et_equation;
+                    match (equation, et_params) {
+                        (EtEquation::Sacramento, None) => {}
+                        (EtEquation::Sacramento, Some((_, line))) => {
+                            return Err(KalixIoError::Validate(format!("Error on line {}: Node '{}' has et_params but no et_equation; the native Sacramento equation takes no parameters",
+                                                   line, node_name)));
+                        }
+                        (_, None) => {
+                            return Err(KalixIoError::Validate(format!("Error on line {}: Node '{}' uses et_equation = {} and needs et_params = p1, p2",
+                                                   section_line_number, node_name, equation.as_name())));
+                        }
+                        (_, Some((values, line))) => {
+                            if values.len() != 2 {
+                                return Err(KalixIoError::Parse(format!("Error on line {}: Sacramento et_params must have 2 values (p1, p2), got {}",
+                                                   line, values.len())));
+                            }
+                            n.sacramento_model.et_p1 = values[0];
+                            n.sacramento_model.et_p2 = values[1];
                         }
                     }
                     NodeEnum::SacramentoNode(n)
@@ -1807,6 +1841,12 @@ pub fn render_canonical_0_0_1(model: &Model) -> IniDocument {
                 let params = n.sacramento_model.get_params_as_vec();
                 let params_str = format_vec_as_multiline_table(&params, 4, 4);
                 ini_doc.set_property(section_name.as_str(), "params", params_str.as_str());
+                // Only emit the ET equation lines when non-default, to keep native Sacramento models diff-clean.
+                let m = &n.sacramento_model;
+                if m.et_equation != EtEquation::Sacramento {
+                    ini_doc.set_property(section_name.as_str(), "et_equation", m.et_equation.as_name());
+                    ini_doc.set_property(section_name.as_str(), "et_params", &format!("{}, {}", m.et_p1, m.et_p2));
+                }
             }
             NodeEnum::SplitterNode(n) => {
                 let section_name = format!("node.{}", n.name);

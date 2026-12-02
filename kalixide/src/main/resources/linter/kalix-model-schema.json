@@ -160,7 +160,7 @@
         "evap",
         "params"
       ],
-      "optional_params": [],
+      "optional_params": ["et_equation", "et_params"],
       "dsnode_params": [
         "ds_1"
       ],
@@ -168,6 +168,15 @@
         "type": {
           "type": "literal",
           "value": "sacramento"
+        },
+        "et_equation": {
+          "type": "string",
+          "description": "Evaporation equation for the upper and lower zone tension water (E1 and E3): 'sacramento' (native, default), or the MARRMoT 'evap_3', 'evap_4', 'evap_8', 'evap_19' or 'evap_21' (Burns et al., 2026). Any other choice than 'sacramento' needs et_params. No validation on value."
+        },
+        "et_params": {
+          "type": "number_sequence",
+          "count": 2,
+          "description": "Parameters p1, p2 of the chosen et_equation (optimisable as et_p1, et_p2). evap_3 uses p1 only."
         },
         "loc": {
           "type": "coordinates",

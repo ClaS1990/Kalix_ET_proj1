@@ -4,6 +4,80 @@ use crate::hydrology::routing::unit_hydrograph::uh_prealloc_32::UHPrealloc32;
 const PDN20: f64 = 5.08;
 const PDNOR: f64 = 25.4;
 
+/// The equation that converts evaporative demand into evaporation from the
+/// two tension water stores: E1 from the upper zone and E3 from the lower.
+/// `Sacramento` is the model's own form: E1 = PET * UZTWC / UZTWM and
+/// E3 = residual * LZTWC / (UZTWM + LZTWM), where the residual is the PET
+/// that E1 and E2 leave. The others are MARRMoT flux functions (Knoben et
+/// al., 2019), the five ranked highest by Burns et al. (2026, HESS 30,
+/// 4509-4528, Table 3), with the same p1, p2 for both stores:
+/// - E1 takes S = UZTWC, Smax = UZTWM, Ep = PET;
+/// - E3 takes S = LZTWC, Smax = UZTWM + LZTWM, Ep = the residual, as the
+///   native form does, so only the scaling changes.
+///
+/// MARRMoT's `S/dt` cap is not applied inside the equation. For E1 the
+/// model's own exhaustion logic caps it at UZTWC and passes the unmet PET to
+/// the upper zone free water (E2), as for the native equation; E3 is capped
+/// at LZTWC. The other terms (E2, E5 and riparian) keep their native formulas.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EtEquation {
+    /// Native Sacramento: Ep * S / Smax.
+    #[default]
+    Sacramento,
+    /// evap_3: min(Ep * S / (p1 * Smax), Ep). p1 is the wilting point as a
+    /// fraction of Smax. p2 is not used.
+    Evap3,
+    /// evap_4: Ep * max(0, p1 * (S - p2*Smax) / (Smax - p2*Smax)). p1 is a
+    /// scaling factor, p2 the wilting point as a fraction of Smax.
+    Evap4,
+    /// evap_8, single store (S1/(S1+S2) = 1): min(p1 * Ep, p1 * Ep * S / p2).
+    /// p1 is the vegetated fraction, p2 the wilting point [mm].
+    Evap8,
+    /// evap_19: min(Ep, p1 * Ep * (S / Smax)^p2). p1 is a linear scaling
+    /// factor, p2 an exponent.
+    Evap19,
+    /// evap_21: Ep * max(p2, min(S / p1, 1)). p1 is the wilting point [mm],
+    /// p2 the minimum rate as a fraction of Ep.
+    Evap21,
+}
+
+impl EtEquation {
+    /// Parses a model-file name; `None` for anything unrecognised. Accepts
+    /// the MARRMoT names (`evap_19`) and the bare equation numbers (`19`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "sacramento" | "default" => Some(EtEquation::Sacramento),
+            "evap_3" | "3" => Some(EtEquation::Evap3),
+            "evap_4" | "4" => Some(EtEquation::Evap4),
+            "evap_8" | "8" => Some(EtEquation::Evap8),
+            "evap_19" | "19" => Some(EtEquation::Evap19),
+            "evap_21" | "21" => Some(EtEquation::Evap21),
+            _ => None,
+        }
+    }
+
+    /// The model-file name, the inverse of `from_name`.
+    pub fn as_name(self) -> &'static str {
+        match self {
+            EtEquation::Sacramento => "sacramento",
+            EtEquation::Evap3 => "evap_3",
+            EtEquation::Evap4 => "evap_4",
+            EtEquation::Evap8 => "evap_8",
+            EtEquation::Evap19 => "evap_19",
+            EtEquation::Evap21 => "evap_21",
+        }
+    }
+
+    /// The optimisable parameter names the equation uses.
+    pub fn parameter_names(self) -> &'static [&'static str] {
+        match self {
+            EtEquation::Sacramento => &[],
+            EtEquation::Evap3 => &["et_p1"],
+            _ => &["et_p1", "et_p2"],
+        }
+    }
+}
+
 #[derive(Default)]
 #[derive(Clone)]
 pub struct Sacramento {
@@ -40,6 +114,11 @@ pub struct Sacramento {
     pub uzk: f64,
     pub uztwm: f64,
     pub zperc: f64,
+
+    // Evapotranspiration equation for E1 and its parameters (see EtEquation)
+    pub et_equation: EtEquation,
+    pub et_p1: f64,
+    pub et_p2: f64,
 
     // Flow components (public)
     pub roimp: f64,
@@ -216,6 +295,39 @@ impl Sacramento {
     }
 
 
+    /// Evaporation demand from a tension water store under `et_equation`,
+    /// before it is limited by the water the store holds: `ep` is the
+    /// demand offered to the store, `s` its content and `smax` its capacity
+    /// (> 0). Not called for the native equation, whose E1 and E3 forms
+    /// differ and are written out where they are used.
+    #[inline]
+    fn et_equation_demand(&self, ep: f64, s: f64, smax: f64) -> f64 {
+        let p1 = self.et_p1;
+        let p2 = self.et_p2;
+        let ratio = s / smax;
+        match self.et_equation {
+            EtEquation::Sacramento => ep * ratio,
+            EtEquation::Evap3 => {
+                // A wilting point of 0 makes the store always unstressed
+                if p1 > 0.0 { ep * (ratio / p1).min(1.0) } else { ep }
+            }
+            EtEquation::Evap4 => {
+                // A wilting point at or above capacity leaves no stress range
+                if p2 < 1.0 { ep * (p1 * (ratio - p2) / (1.0 - p2)).max(0.0) } else { 0.0 }
+            }
+            EtEquation::Evap8 => {
+                let stress = if p2 > 0.0 { (s / p2).min(1.0) } else { 1.0 };
+                (p1 * ep * stress).max(0.0)
+            }
+            EtEquation::Evap19 => ep.min(p1 * ratio.max(0.0).powf(p2) * ep),
+            EtEquation::Evap21 => {
+                let stress = if p1 > 0.0 { (s / p1).min(1.0) } else { 1.0 };
+                ep * p2.max(stress)
+            }
+        }
+    }
+
+
     /// Test-only access to internal upper-zone state, letting tests drive the
     /// evaporation branches directly without contriving a spin-up sequence.
     /// Resets `adimc` to its starting condition (adimc = uztwc + lztwc), as
@@ -225,6 +337,14 @@ impl Sacramento {
         self.uztwc = uztwc;
         self.uzfwc = uzfwc;
         self.evapuzfw = evapuzfw;
+        self.adimc = self.uztwc + self.lztwc;
+    }
+
+    /// Test-only access to the lower zone tension water, as
+    /// `set_uz_state_for_test` gives to the upper zone. Resets `adimc` the same way.
+    #[cfg(test)]
+    pub(crate) fn set_lztw_for_test(&mut self, lztwc: f64) {
+        self.lztwc = lztwc;
         self.adimc = self.uztwc + self.lztwc;
     }
 
@@ -295,7 +415,11 @@ impl Sacramento {
         // Evaporation from upper zone tension water
         let mut evapuztw = 0f64;
         if self.uztwm > 0f64 {
-            evapuztw = evapt * self.uztwc / self.uztwm;
+            evapuztw = if self.et_equation == EtEquation::Sacramento {
+                evapt * self.uztwc / self.uztwm
+            } else {
+                self.et_equation_demand(evapt, self.uztwc, self.uztwm)
+            };
         }
 
         // Evaporation from upper zone free water: free water supplies whatever
@@ -331,8 +455,16 @@ impl Sacramento {
         let mut e3 = 0f64;
         let mut e5 = 0f64;
         if self.uztwm + self.lztwm > 0f64 {
-            e3 = self.lztwc.min((evapt - evapuztw - self.evapuzfw) *
-                self.lztwc / (self.uztwm + self.lztwm));
+            if self.et_equation == EtEquation::Sacramento {
+                e3 = self.lztwc.min((evapt - evapuztw - self.evapuzfw) *
+                    self.lztwc / (self.uztwm + self.lztwm));
+            } else {
+                // The equation replaces the native linear scaling only: the
+                // same relative storage, LZTWC / (UZTWM + LZTWM), and the same
+                // demand, the PET that E1 and E2 leave
+                let residual = (evapt - evapuztw - self.evapuzfw).max(0f64);
+                e3 = self.lztwc.min(self.et_equation_demand(residual, self.lztwc, self.uztwm + self.lztwm));
+            }
             e5 = self.adimc.min(evapuztw + ((evapt - evapuztw - self.evapuzfw) *
                 (self.adimc - evapuztw - self.uztwc) / (self.uztwm + self.lztwm)));
         }
